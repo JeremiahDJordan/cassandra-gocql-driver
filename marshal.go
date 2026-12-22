@@ -2614,6 +2614,10 @@ func (tuple TupleTypeInfo) Unmarshal(data []byte, value interface{}) error {
 			if len(data) >= 4 {
 				p, data = readBytes(data)
 			}
+			// Skip nil destinations, matching Scan.
+			if v[i] == nil {
+				continue
+			}
 			err := Unmarshal(tuple.Elems[i], p, v[i])
 			if err != nil {
 				return err
