@@ -1743,26 +1743,30 @@ func (is *iterScanner) Next() bool {
 		return false
 	}
 
+	buf := iter.framer.buf
 	for i := 0; i < len(is.cols); i++ {
-		col, err := iter.readColumn()
+		var err error
+		is.cols[i], buf, err = splitBytes(buf)
 		if err != nil {
+			iter.framer.buf = buf
 			iter.err = err
 			return false
 		}
-		is.cols[i] = col
 	}
+	iter.framer.buf = buf
 	iter.pos++
 	is.valid = true
 
 	return true
 }
 
-func scanColumn(p []byte, col ColumnInfo, dest []interface{}) (int, error) {
+func scanColumn(p []byte, col *ColumnInfo, dest []interface{}) (int, error) {
 	if tuple, ok := col.TypeInfo.(TupleTypeInfo); ok {
 		count := len(tuple.Elems)
 		// here we pass in a slice of the struct which has the number number of
 		// values as elements in the tuple
-		if err := Unmarshal(col.TypeInfo, p, dest[:count]); err != nil {
+		// Copy dest[:count] so Scan's variadic dest slice does not escape to the heap.
+		if err := Unmarshal(col.TypeInfo, p, append([]interface{}(nil), dest[:count]...)); err != nil {
 			return 0, err
 		}
 		return count, nil
@@ -1794,9 +1798,9 @@ func (is *iterScanner) Scan(dest ...interface{}) error {
 	// slices of dest
 	i := 0
 	var err error
-	for c, col := range iter.meta.columns {
+	for c := range iter.meta.columns {
 		var n int
-		n, err = scanColumn(is.cols[c], col, dest[i:])
+		n, err = scanColumn(is.cols[c], &iter.meta.columns[c], dest[i:])
 		if err != nil {
 			break
 		}
@@ -1823,10 +1827,6 @@ func (iter *Iter) Scanner() Scanner {
 	}
 
 	return &iterScanner{iter: iter, cols: make([][]byte, len(iter.meta.columns))}
-}
-
-func (iter *Iter) readColumn() ([]byte, error) {
-	return iter.framer.readBytes()
 }
 
 // Scan consumes the next row of the iterator and copies the columns of the
@@ -1926,20 +1926,27 @@ func (iter *Iter) Scan(dest ...interface{}) bool {
 	// i is the current position in dest, could posible replace it and just use
 	// slices of dest
 	i := 0
-	for _, col := range iter.meta.columns {
-		colBytes, err := iter.readColumn()
+	// Advance a local slice and write it back once per row to avoid a GC write barrier per column.
+	buf := iter.framer.buf
+	for c := range iter.meta.columns {
+		var colBytes []byte
+		var err error
+		colBytes, buf, err = splitBytes(buf)
 		if err != nil {
+			iter.framer.buf = buf
 			iter.err = err
 			return false
 		}
 
-		n, err := scanColumn(colBytes, col, dest[i:])
+		n, err := scanColumn(colBytes, &iter.meta.columns[c], dest[i:])
 		if err != nil {
+			iter.framer.buf = buf
 			iter.err = err
 			return false
 		}
 		i += n
 	}
+	iter.framer.buf = buf
 
 	iter.pos++
 	return true

@@ -100,6 +100,18 @@ func Marshal(info TypeInfo, value interface{}) ([]byte, error) {
 //
 // For supported CQL to Go type conversions, see Iter.Scan documentation.
 func Unmarshal(info TypeInfo, data []byte, value interface{}) error {
+	// Fast path to avoid reflection for common pointer types.
+	// Nil data for *[]byte falls through to zero the slice.
+	switch value.(type) {
+	case *string, *bool, *int, *int8, *int16, *int32, *int64, *uint, *uint8, *uint16, *uint32, *uint64,
+		*float32, *float64, *time.Time, *UUID:
+		return info.Unmarshal(data, value)
+	case *[]byte:
+		if data != nil {
+			return info.Unmarshal(data, value)
+		}
+	}
+
 	if v, ok := value.(Unmarshaler); ok {
 		return v.UnmarshalCQL(info, data)
 	}
