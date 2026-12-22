@@ -28,10 +28,14 @@
 package lz4
 
 import (
+	"bytes"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -250,4 +254,40 @@ func createBufWithCapAndData(data string, cap int) []byte {
 	buf := make([]byte, cap)
 	copy(buf, data)
 	return buf[:len(data)]
+}
+
+func TestLZ4Compressor_ConcurrentUse(t *testing.T) {
+	var c LZ4Compressor
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for size := 100; size <= 100000; size *= 10 {
+				original := bytes.Repeat([]byte(fmt.Sprintf("goroutine %d ", i)), size/12)
+				encoded, err := c.AppendCompressed(nil, original)
+				assert.NoError(t, err)
+				decoded, err := c.AppendDecompressed(nil, encoded, uint32(len(original)))
+				assert.NoError(t, err)
+				assert.True(t, bytes.Equal(original, decoded), "goroutine %d, size %d", i, size)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func BenchmarkLZ4Compressor_AppendCompressed(b *testing.B) {
+	for _, size := range []int{128, 4096, 1<<17 - 1} {
+		b.Run(fmt.Sprintf("size=%d", size), func(b *testing.B) {
+			var c LZ4Compressor
+			src := bytes.Repeat([]byte("0123456789abcdef"), size/16+1)[:size]
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := c.AppendCompressed(nil, src); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

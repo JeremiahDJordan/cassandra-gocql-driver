@@ -27,6 +27,7 @@ package lz4
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	"github.com/pierrec/lz4/v4"
 )
@@ -49,13 +50,23 @@ func (s LZ4Compressor) Name() string {
 
 const dataLengthSize = 4
 
+// compressorPool reuses *lz4.Compressor instances to avoid reallocating their >128 KiB hash tables.
+var compressorPool = sync.Pool{
+	New: func() interface{} { return new(lz4.Compressor) },
+}
+
+func compressBlock(src, dst []byte) (int, error) {
+	compressor := compressorPool.Get().(*lz4.Compressor)
+	defer compressorPool.Put(compressor)
+	return compressor.CompressBlock(src, dst)
+}
+
 func (s LZ4Compressor) AppendCompressedWithLength(dst, src []byte) ([]byte, error) {
 	maxLength := lz4.CompressBlockBound(len(src))
 	oldDstLen := len(dst)
 	dst = grow(dst, maxLength+dataLengthSize)
 
-	var compressor lz4.Compressor
-	n, err := compressor.CompressBlock(src, dst[oldDstLen+dataLengthSize:])
+	n, err := compressBlock(src, dst[oldDstLen+dataLengthSize:])
 	// According to lz4.CompressBlock doc, it doesn't fail as long as the dst
 	// buffer length is at least lz4.CompressBlockBound(len(data))) bytes, but
 	// we check for error anyway just to be thorough.
@@ -86,8 +97,7 @@ func (s LZ4Compressor) AppendCompressed(dst, src []byte) ([]byte, error) {
 	oldDstLen := len(dst)
 	dst = grow(dst, maxLength)
 
-	var compressor lz4.Compressor
-	n, err := compressor.CompressBlock(src, dst[oldDstLen:])
+	n, err := compressBlock(src, dst[oldDstLen:])
 	if err != nil {
 		return nil, err
 	}
