@@ -270,11 +270,11 @@ func (m testMockedCompressor) Name() string {
 	return "testMockedCompressor"
 }
 
-func (m testMockedCompressor) AppendCompressed(_, src []byte) ([]byte, error) {
+func (m testMockedCompressor) AppendCompressed(dst, src []byte) ([]byte, error) {
 	if m.expectedError != nil {
 		return nil, m.expectedError
 	}
-	return src, nil
+	return append(dst, src...), nil
 }
 
 func (m testMockedCompressor) AppendDecompressed(_, src []byte, decompressedLength uint32) ([]byte, error) {
@@ -361,7 +361,7 @@ func Test_readUncompressedFrame(t *testing.T) {
 			err := req.buildFrame(framer, 128)
 			require.NoError(t, err)
 
-			frame, err := newUncompressedSegment(framer.buf, true)
+			frame, err := appendUncompressedSegment(nil, framer.buf, true)
 			require.NoError(t, err)
 
 			if tt.modifyFrame != nil {
@@ -472,7 +472,7 @@ func Test_readCompressedFrame(t *testing.T) {
 			err := req.buildFrame(framer, 128)
 			require.NoError(t, err)
 
-			frame, err := newCompressedSegment(framer.buf, true, testMockedCompressor{})
+			frame, err := appendCompressedSegment(nil, framer.buf, true, testMockedCompressor{})
 			require.NoError(t, err)
 
 			if tt.modifyFrameFn != nil {

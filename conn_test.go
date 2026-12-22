@@ -1473,7 +1473,7 @@ finish:
 	}
 
 	if *useProtoV5 && *startupCompleted {
-		segment, err := newUncompressedSegment(respFrame.buf, true)
+		segment, err := appendUncompressedSegment(nil, respFrame.buf, true)
 		if err == nil {
 			_, err = conn.Write(segment)
 		}
@@ -1579,7 +1579,7 @@ func TestConnProcessAllFramesInSingleSegment(t *testing.T) {
 		buf = append(buf, framer1.buf...)
 		buf = append(buf, framer2.buf...)
 
-		uncompressedSegment, err := newUncompressedSegment(buf, true)
+		uncompressedSegment, err := appendUncompressedSegment(nil, buf, true)
 		require.NoError(t, err)
 
 		_, err = client.Write(uncompressedSegment)

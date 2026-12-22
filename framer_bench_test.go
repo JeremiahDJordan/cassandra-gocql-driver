@@ -26,9 +26,12 @@ package gocql
 
 import (
 	"compress/gzip"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"testing"
+
+	"github.com/apache/cassandra-gocql-driver/v2/lz4"
 )
 
 func readGzipData(path string) ([]byte, error) {
@@ -67,6 +70,33 @@ func BenchmarkParseRowsFrame(b *testing.B) {
 		_, err = framer.parseFrame()
 		if err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPrepareModernLayout(b *testing.B) {
+	for _, tc := range []struct {
+		name       string
+		compressor Compressor
+	}{
+		{"plain", nil},
+		{"lz4", lz4.LZ4Compressor{}},
+	} {
+		for _, size := range []int{150, 4096, 500000} {
+			b.Run(fmt.Sprintf("%s/size=%d", tc.name, size), func(b *testing.B) {
+				buf := make([]byte, size)
+				for i := range buf {
+					buf[i] = byte(i * i >> 8)
+				}
+				b.SetBytes(int64(size))
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					f := framer{proto: protoVersion5, compres: tc.compressor, buf: buf}
+					if err := f.prepareModernLayout(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		}
 	}
 }

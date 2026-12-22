@@ -493,9 +493,9 @@ func TestByteMetricsSharedSegment(t *testing.T) {
 			var segment []byte
 			var err error
 			if compressed {
-				segment, err = newCompressedSegment(payload, true, compressor)
+				segment, err = appendCompressedSegment(nil, payload, true, compressor)
 			} else {
-				segment, err = newUncompressedSegment(payload, true)
+				segment, err = appendUncompressedSegment(nil, payload, true)
 			}
 			require.NoError(t, err)
 			received := make(chan error, 1)
