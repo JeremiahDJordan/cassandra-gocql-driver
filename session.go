@@ -1765,7 +1765,8 @@ func scanColumn(p []byte, col *ColumnInfo, dest []interface{}) (int, error) {
 		count := len(tuple.Elems)
 		// here we pass in a slice of the struct which has the number number of
 		// values as elements in the tuple
-		if err := Unmarshal(col.TypeInfo, p, dest[:count]); err != nil {
+		// Copy dest[:count] so Scan's variadic dest slice does not escape to the heap.
+		if err := Unmarshal(col.TypeInfo, p, append([]interface{}(nil), dest[:count]...)); err != nil {
 			return 0, err
 		}
 		return count, nil
