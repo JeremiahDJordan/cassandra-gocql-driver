@@ -1743,14 +1743,17 @@ func (is *iterScanner) Next() bool {
 		return false
 	}
 
+	buf := iter.framer.buf
 	for i := 0; i < len(is.cols); i++ {
-		col, err := iter.readColumn()
+		var err error
+		is.cols[i], buf, err = splitBytes(buf)
 		if err != nil {
+			iter.framer.buf = buf
 			iter.err = err
 			return false
 		}
-		is.cols[i] = col
 	}
+	iter.framer.buf = buf
 	iter.pos++
 	is.valid = true
 
@@ -1823,10 +1826,6 @@ func (iter *Iter) Scanner() Scanner {
 	}
 
 	return &iterScanner{iter: iter, cols: make([][]byte, len(iter.meta.columns))}
-}
-
-func (iter *Iter) readColumn() ([]byte, error) {
-	return iter.framer.readBytes()
 }
 
 // Scan consumes the next row of the iterator and copies the columns of the
@@ -1926,20 +1925,27 @@ func (iter *Iter) Scan(dest ...interface{}) bool {
 	// i is the current position in dest, could posible replace it and just use
 	// slices of dest
 	i := 0
+	// Advance a local slice and write it back once per row to avoid a GC write barrier per column.
+	buf := iter.framer.buf
 	for _, col := range iter.meta.columns {
-		colBytes, err := iter.readColumn()
+		var colBytes []byte
+		var err error
+		colBytes, buf, err = splitBytes(buf)
 		if err != nil {
+			iter.framer.buf = buf
 			iter.err = err
 			return false
 		}
 
 		n, err := scanColumn(colBytes, col, dest[i:])
 		if err != nil {
+			iter.framer.buf = buf
 			iter.err = err
 			return false
 		}
 		i += n
 	}
+	iter.framer.buf = buf
 
 	iter.pos++
 	return true

@@ -76,6 +76,42 @@ func newRowsIter(numRows int, buf []byte) *Iter {
 	}
 }
 
+func TestIterRows(t *testing.T) {
+	texts := []string{"one", "two", "three"}
+	var buf []byte
+	for i, text := range texts {
+		buf = appendBytes(buf, []byte{0, 0, 0, byte(i + 1)})
+		buf = appendBytes(buf, []byte(text))
+	}
+	// The last value is truncated.
+	buf = buf[:len(buf)-1]
+	const expectedErr = "not enough bytes in buffer to read bytes require 5 got: 4"
+
+	var id int
+	var value string
+
+	t.Run("Scan", func(t *testing.T) {
+		iter := newRowsIter(3, buf)
+		for i, text := range texts[:2] {
+			require.True(t, iter.Scan(&id, &value))
+			require.Equal(t, []interface{}{i + 1, text}, []interface{}{id, value})
+		}
+		require.False(t, iter.Scan(&id, &value))
+		require.EqualError(t, iter.Close(), expectedErr)
+	})
+
+	t.Run("Scanner", func(t *testing.T) {
+		scanner := newRowsIter(3, buf).Scanner()
+		for i, text := range texts[:2] {
+			require.True(t, scanner.Next())
+			require.NoError(t, scanner.Scan(&id, &value))
+			require.Equal(t, []interface{}{i + 1, text}, []interface{}{id, value})
+		}
+		require.False(t, scanner.Next())
+		require.EqualError(t, scanner.Err(), expectedErr)
+	})
+}
+
 func TestIterScanColumnAfterTuple(t *testing.T) {
 	newIter := func() *Iter {
 		var buf []byte
@@ -140,5 +176,26 @@ func TestIterMapScanSkip(t *testing.T) {
 			require.NoError(t, iter.Close())
 			require.Equal(t, expected, m)
 		})
+	}
+}
+
+func BenchmarkIterScan(b *testing.B) {
+	const numRows = 1000
+	var buf []byte
+	for i := 0; i < numRows; i++ {
+		buf = appendBytes(buf, []byte{0, 0, byte(i >> 8), byte(i)})
+		buf = appendBytes(buf, []byte("a value of a text column"))
+	}
+
+	var id int
+	var value []byte
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		iter := newRowsIter(numRows, buf)
+		for iter.Scan(&id, &value) {
+		}
+		if err := iter.Close(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

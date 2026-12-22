@@ -2152,22 +2152,28 @@ func (f *framer) readStringList() ([]string, error) {
 }
 
 func (f *framer) readBytes() ([]byte, error) {
-	size, err := f.readInt()
-	if err != nil {
-		return nil, err
+	b, rest, err := splitBytes(f.buf)
+	f.buf = rest
+	return b, err
+}
+
+// splitBytes reads a [bytes] value from buf and returns the value and remaining bytes.
+func splitBytes(buf []byte) (value, rest []byte, err error) {
+	if len(buf) < 4 {
+		return nil, buf, fmt.Errorf("not enough bytes in buffer to read int require 4 got: %d", len(buf))
 	}
+
+	size := int(readInt(buf))
+	buf = buf[4:]
 	if size < 0 {
-		return nil, nil
+		return nil, buf, nil
 	}
 
-	if len(f.buf) < size {
-		return nil, fmt.Errorf("not enough bytes in buffer to read bytes require %d got: %d", size, len(f.buf))
+	if len(buf) < size {
+		return nil, buf, fmt.Errorf("not enough bytes in buffer to read bytes require %d got: %d", size, len(buf))
 	}
 
-	l := f.buf[:size]
-	f.buf = f.buf[size:]
-
-	return l, nil
+	return buf[:size], buf[size:], nil
 }
 
 func (f *framer) readShortBytes() ([]byte, error) {
