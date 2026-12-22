@@ -179,6 +179,27 @@ func TestIterMapScanSkip(t *testing.T) {
 	}
 }
 
+func TestIterScanAllocations(t *testing.T) {
+	const numRows = 100
+	var buf []byte
+	for i := 0; i < numRows; i++ {
+		buf = appendBytes(buf, []byte{0, 0, 0, byte(i)})
+		buf = appendBytes(buf, []byte("value"))
+	}
+
+	var id int
+	value := make([]byte, 0, 16)
+	allocs := testing.AllocsPerRun(10, func() {
+		iter := newRowsIter(numRows, buf)
+		for iter.Scan(&id, &value) {
+		}
+		if err := iter.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	require.Less(t, allocs, float64(numRows), "Scan allocates for each row")
+}
+
 func BenchmarkIterScan(b *testing.B) {
 	const numRows = 1000
 	var buf []byte
