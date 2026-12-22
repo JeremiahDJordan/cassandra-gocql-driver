@@ -231,6 +231,10 @@ func (iter *Iter) MapScan(m map[string]interface{}) bool {
 	}
 	if iter.Scan(values...) {
 		for i, name := range columnNames {
+			if values[i] == nil {
+				// Leave skipped columns as nil.
+				continue
+			}
 			if iptr, ok := values[i].(*interface{}); ok {
 				m[name] = *iptr
 			} else {
