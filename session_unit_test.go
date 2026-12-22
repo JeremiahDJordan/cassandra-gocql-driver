@@ -30,6 +30,8 @@ package gocql
 import (
 	"context"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestAsyncSessionInit(t *testing.T) {
@@ -56,5 +58,87 @@ func TestAsyncSessionInit(t *testing.T) {
 	// make sure the session works
 	if err := db.Query("void").Exec(); err != nil {
 		t.Fatalf("unexpected error from void")
+	}
+}
+
+// newRowsIter returns an Iter over numRows rows of (int, text) columns encoded in buf.
+func newRowsIter(numRows int, buf []byte) *Iter {
+	return &Iter{
+		meta: resultMetadata{
+			columns: []ColumnInfo{
+				{Name: "id", TypeInfo: intTypeInfo{}},
+				{Name: "value", TypeInfo: varcharLikeTypeInfo{typ: TypeVarchar}},
+			},
+			actualColCount: 2,
+		},
+		numRows: numRows,
+		framer:  &framer{buf: buf},
+	}
+}
+
+func TestIterScanColumnAfterTuple(t *testing.T) {
+	newIter := func() *Iter {
+		var buf []byte
+		for i, text := range []string{"one", "two"} {
+			tuple := appendBytes(nil, []byte{0, 0, 0, byte(i + 1)})
+			buf = appendBytes(buf, appendBytes(tuple, []byte(text)))
+		}
+		iter := newRowsIter(1, appendBytes(buf, []byte("last")))
+		tuple := TupleTypeInfo{Elems: []TypeInfo{intTypeInfo{}, varcharLikeTypeInfo{typ: TypeVarchar}}}
+		iter.meta.columns = []ColumnInfo{{TypeInfo: tuple}, {TypeInfo: tuple}, {TypeInfo: tuple.Elems[1]}}
+		iter.meta.actualColCount = 5
+		return iter
+	}
+
+	var id1, id2 int
+	var value1, value2, last string
+	for _, tc := range []struct {
+		name     string
+		dest     []interface{}
+		expected []interface{}
+	}{
+		{"all", []interface{}{&id1, &value1, &id2, &value2, &last}, []interface{}{1, "one", 2, "two", "last"}},
+		{"skip first tuple", []interface{}{nil, nil, &id2, &value2, &last}, []interface{}{0, "", 2, "two", "last"}},
+		{"skip an element of each tuple", []interface{}{nil, &value1, &id2, nil, &last}, []interface{}{0, "one", 2, "", "last"}},
+		{"skip second tuple", []interface{}{&id1, &value1, nil, nil, &last}, []interface{}{1, "one", 0, "", "last"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id1, value1, id2, value2, last = 0, "", 0, "", ""
+			iter := newIter()
+			require.True(t, iter.Scan(tc.dest...))
+			require.NoError(t, iter.Close())
+			require.Equal(t, tc.expected, []interface{}{id1, value1, id2, value2, last})
+
+			id1, value1, id2, value2, last = 0, "", 0, "", ""
+			scanner := newIter().Scanner()
+			require.True(t, scanner.Next())
+			require.NoError(t, scanner.Scan(tc.dest...))
+			require.NoError(t, scanner.Err())
+			require.Equal(t, tc.expected, []interface{}{id1, value1, id2, value2, last})
+		})
+	}
+}
+
+func TestIterMapScanSkip(t *testing.T) {
+	newIter := func() *Iter {
+		pair := appendBytes(appendBytes(nil, []byte{0, 0, 0, 1}), []byte("one"))
+		iter := newRowsIter(1, appendBytes(appendBytes(nil, pair), []byte("last")))
+		tuple := TupleTypeInfo{Elems: []TypeInfo{intTypeInfo{}, varcharLikeTypeInfo{typ: TypeVarchar}}}
+		iter.meta.columns = []ColumnInfo{{Name: "pair", TypeInfo: tuple}, {Name: "last", TypeInfo: tuple.Elems[1]}}
+		iter.meta.actualColCount = 3
+		return iter
+	}
+
+	for _, skipped := range []string{"pair[0]", "pair[1]", "last"} {
+		t.Run(skipped, func(t *testing.T) {
+			expected := map[string]interface{}{"pair[0]": 1, "pair[1]": "one", "last": "last"}
+			expected[skipped] = nil
+
+			iter := newIter()
+			m := map[string]interface{}{skipped: nil}
+			require.True(t, iter.MapScan(m))
+			require.NoError(t, iter.Close())
+			require.Equal(t, expected, m)
+		})
 	}
 }

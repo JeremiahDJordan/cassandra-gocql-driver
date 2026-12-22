@@ -1758,14 +1758,7 @@ func (is *iterScanner) Next() bool {
 }
 
 func scanColumn(p []byte, col ColumnInfo, dest []interface{}) (int, error) {
-	if dest[0] == nil {
-		return 1, nil
-	}
-
-	if col.TypeInfo.Type() == TypeTuple {
-		// this will panic, actually a bug, please report
-		tuple := col.TypeInfo.(TupleTypeInfo)
-
+	if tuple, ok := col.TypeInfo.(TupleTypeInfo); ok {
 		count := len(tuple.Elems)
 		// here we pass in a slice of the struct which has the number number of
 		// values as elements in the tuple
@@ -1773,12 +1766,16 @@ func scanColumn(p []byte, col ColumnInfo, dest []interface{}) (int, error) {
 			return 0, err
 		}
 		return count, nil
-	} else {
-		if err := Unmarshal(col.TypeInfo, p, dest[0]); err != nil {
-			return 0, err
-		}
+	}
+
+	if dest[0] == nil {
 		return 1, nil
 	}
+
+	if err := Unmarshal(col.TypeInfo, p, dest[0]); err != nil {
+		return 0, err
+	}
+	return 1, nil
 }
 
 func (is *iterScanner) Scan(dest ...interface{}) error {
@@ -1797,9 +1794,9 @@ func (is *iterScanner) Scan(dest ...interface{}) error {
 	// slices of dest
 	i := 0
 	var err error
-	for _, col := range iter.meta.columns {
+	for c, col := range iter.meta.columns {
 		var n int
-		n, err = scanColumn(is.cols[i], col, dest[i:])
+		n, err = scanColumn(is.cols[c], col, dest[i:])
 		if err != nil {
 			break
 		}
