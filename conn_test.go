@@ -979,6 +979,68 @@ func TestWriteCoalescing_WriteAfterClose(t *testing.T) {
 	}
 }
 
+// failingWriter fails its first write with err after n bytes.
+type failingWriter struct {
+	bytes.Buffer
+	n      int
+	err    error
+	failed bool
+}
+
+func (w *failingWriter) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.failed {
+		return w.Buffer.Write(p)
+	}
+	w.failed = true
+	w.Buffer.Write(p[:w.n])
+	return w.n, w.err
+}
+
+func TestWriteAfterFailedWrite(t *testing.T) {
+	quit := make(chan struct{})
+	defer close(quit)
+	writers := map[string]func(w deadlineWriter) contextWriter{
+		"deadlineContextWriter": func(w deadlineWriter) contextWriter {
+			return &deadlineContextWriter{w: w, timeout: time.Second, semaphore: make(chan struct{}, 1), quit: quit}
+		},
+		"writeCoalescer": func(w deadlineWriter) contextWriter {
+			return newWriteCoalescer(w, time.Second, time.Millisecond, quit)
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		n    int
+		err  error
+		// next is the expected error from the subsequent write.
+		next error
+		// received is the data written to the underlying writer.
+		received string
+	}{
+		{"part of a frame", 1, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, "o"},
+		{"part of a frame, context error", 1, context.DeadlineExceeded, context.DeadlineExceeded, "o"},
+		{"nothing", 0, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, ""},
+		{"nothing, context error", 0, context.DeadlineExceeded, nil, "two"},
+	} {
+		for name, newWriter := range writers {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				fw := failingWriter{n: tc.n, err: tc.err}
+				w := newWriter(&fw)
+				n, err := w.writeContext(context.Background(), []byte("one"))
+				require.Equal(t, tc.n, n)
+				require.Equal(t, tc.err, err)
+
+				_, err = w.writeContext(context.Background(), []byte("two"))
+				require.Equal(t, tc.next, err)
+				require.Equal(t, tc.received, fw.String())
+			})
+		}
+	}
+}
+
 func TestSkipMetadata(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
