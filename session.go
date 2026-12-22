@@ -1760,7 +1760,7 @@ func (is *iterScanner) Next() bool {
 	return true
 }
 
-func scanColumn(p []byte, col ColumnInfo, dest []interface{}) (int, error) {
+func scanColumn(p []byte, col *ColumnInfo, dest []interface{}) (int, error) {
 	if tuple, ok := col.TypeInfo.(TupleTypeInfo); ok {
 		count := len(tuple.Elems)
 		// here we pass in a slice of the struct which has the number number of
@@ -1797,9 +1797,9 @@ func (is *iterScanner) Scan(dest ...interface{}) error {
 	// slices of dest
 	i := 0
 	var err error
-	for c, col := range iter.meta.columns {
+	for c := range iter.meta.columns {
 		var n int
-		n, err = scanColumn(is.cols[c], col, dest[i:])
+		n, err = scanColumn(is.cols[c], &iter.meta.columns[c], dest[i:])
 		if err != nil {
 			break
 		}
@@ -1927,7 +1927,7 @@ func (iter *Iter) Scan(dest ...interface{}) bool {
 	i := 0
 	// Advance a local slice and write it back once per row to avoid a GC write barrier per column.
 	buf := iter.framer.buf
-	for _, col := range iter.meta.columns {
+	for c := range iter.meta.columns {
 		var colBytes []byte
 		var err error
 		colBytes, buf, err = splitBytes(buf)
@@ -1937,7 +1937,7 @@ func (iter *Iter) Scan(dest ...interface{}) bool {
 			return false
 		}
 
-		n, err := scanColumn(colBytes, col, dest[i:])
+		n, err := scanColumn(colBytes, &iter.meta.columns[c], dest[i:])
 		if err != nil {
 			iter.framer.buf = buf
 			iter.err = err
