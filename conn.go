@@ -1035,6 +1035,10 @@ type deadlineContextWriter struct {
 
 	// quit closed once the connection is closed.
 	quit chan struct{}
+
+	// err holds the first fatal write error, protected by semaphore.
+	// A failed write may leave a partial frame on the wire, so subsequent writes fail immediately.
+	err error
 }
 
 // writeContext implements contextWriter.
@@ -1053,13 +1057,30 @@ func (c *deadlineContextWriter) writeContext(ctx context.Context, p []byte) (int
 		<-c.semaphore
 	}()
 
-	if c.timeout > 0 {
-		err := c.w.SetWriteDeadline(time.Now().Add(c.timeout))
+	if c.err != nil {
+		return 0, c.err
+	}
+	n, err := writeWithTimeout(c.w, c.timeout, p)
+	if !isCanceledWrite(n, err) {
+		c.err = err
+	}
+	return n, err
+}
+
+func writeWithTimeout(w deadlineWriter, timeout time.Duration, p []byte) (int, error) {
+	if timeout > 0 {
+		err := w.SetWriteDeadline(time.Now().Add(timeout))
 		if err != nil {
 			return 0, err
 		}
 	}
-	return c.w.Write(p)
+	return w.Write(p)
+}
+
+// isCanceledWrite reports whether a write failed with a context error before writing any bytes,
+// leaving the connection safe to reuse.
+func isCanceledWrite(n int, err error) bool {
+	return n == 0 && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
 func newWriteCoalescer(conn deadlineWriter, writeTimeout, coalesceDuration time.Duration,
@@ -1083,6 +1104,10 @@ type writeCoalescer struct {
 	writeCh chan writeRequest
 
 	timeout time.Duration
+
+	// err holds the first fatal write error, accessed only by the writeFlusher goroutine.
+	// A failed write may leave a partial frame on the wire, so subsequent writes fail immediately.
+	err error
 
 	testEnqueuedHook func()
 	testFlushedHook  func()
@@ -1177,22 +1202,17 @@ func (w *writeCoalescer) writeFlusherImpl(timerC <-chan time.Time, resetTimer fu
 
 func (w *writeCoalescer) flush(resultChans []chan<- writeResult, buffers net.Buffers) {
 	// Flush everything we have so far.
-	if w.timeout > 0 {
-		err := w.c.SetWriteDeadline(time.Now().Add(w.timeout))
-		if err != nil {
-			for i := range resultChans {
-				resultChans[i] <- writeResult{
-					n:   0,
-					err: err,
-				}
-			}
-			return
-		}
+	err := w.err
+	if err == nil && w.timeout > 0 {
+		err = w.c.SetWriteDeadline(time.Now().Add(w.timeout))
 	}
-	// Copy buffers because WriteTo modifies buffers in-place.
-	buffers2 := make(net.Buffers, len(buffers))
-	copy(buffers2, buffers)
-	n, err := buffers2.WriteTo(w.c)
+	var n int64
+	if err == nil {
+		// Copy buffers because WriteTo modifies buffers in-place.
+		buffers2 := make(net.Buffers, len(buffers))
+		copy(buffers2, buffers)
+		n, err = buffers2.WriteTo(w.c)
+	}
 	// Writes of bytes before n succeeded, writes of bytes starting from n failed with err.
 	// Use n as remaining byte counter.
 	for i := range buffers {
@@ -1205,6 +1225,9 @@ func (w *writeCoalescer) flush(resultChans []chan<- writeResult, buffers net.Buf
 			n -= int64(len(buffers[i]))
 		} else {
 			// this buffer was not (fully) written.
+			if !isCanceledWrite(int(n), err) {
+				w.err = err
+			}
 			resultChans[i] <- writeResult{
 				n:   int(n),
 				err: err,
@@ -1316,7 +1339,7 @@ func (c *Conn) execInternal(ctx context.Context, req frameBuilder, tracer Tracer
 		// or for us to timeout, close the timeout chan here. Im not entirely sure
 		// but we should not get a response after an error on the write side.
 		close(call.timeout)
-		if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && n == 0 {
+		if isCanceledWrite(n, err) {
 			// We have not started to write this frame.
 			// Release the stream as no response can come from the server on the stream.
 			c.mu.Lock()
