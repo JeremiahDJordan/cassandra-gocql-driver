@@ -535,32 +535,37 @@ func (t *tokenAwareHostPolicy) KeyspaceChanged(update KeyspaceUpdateEvent) {
 }
 
 // updateReplicas updates replicas in clusterMeta for keyspace schema changes.
-// meta must not be nil and it's replicas field will be updated.
 func (t *tokenAwareHostPolicy) updateReplicas(keyspace string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	meta := t.getMetadataReadOnly()
 	ks, err := t.getKeyspaceMetadata(keyspace)
-	if err == nil {
-		strat := ks.placementStrategy
-		if strat != nil {
-			if meta != nil && meta.tokenRing != nil {
-				key := strat.strategyKey()
-				// Only add replica map if strategy key doesn't exist yet.
-				// Multiple keyspaces with identical replication strategies share the same replica map.
-				if _, ok := meta.replicas[key]; !ok {
-					metaUpdate := t.getMetadataForUpdate()
-					newReplicas := make(map[string]tokenRingReplicas, len(meta.replicas))
-					newReplicas[key] = strat.replicaMap(metaUpdate.tokenRing, t.logger)
-					for k, replicas := range metaUpdate.replicas {
-						newReplicas[k] = replicas
-					}
-					metaUpdate.replicas = newReplicas
-					t.metadata.Store(metaUpdate)
-				}
-			}
-		}
+	if err == nil && ks.placementStrategy != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.addReplicas(ks.placementStrategy)
 	}
+}
+
+// addReplicas populates and returns the replica map for strategy if not already present.
+// Multiple keyspaces with identical replication strategies share the same replica map.
+// It must be called with t.mu mutex locked.
+func (t *tokenAwareHostPolicy) addReplicas(strategy placementStrategy) tokenRingReplicas {
+	meta := t.getMetadataForUpdate()
+	if meta.tokenRing == nil {
+		return nil
+	}
+
+	key := strategy.strategyKey()
+	if replicas, ok := meta.replicas[key]; ok {
+		return replicas
+	}
+
+	newReplicas := make(map[string]tokenRingReplicas, len(meta.replicas)+1)
+	for k, replicas := range meta.replicas {
+		newReplicas[k] = replicas
+	}
+	newReplicas[key] = strategy.replicaMap(meta.tokenRing, t.logger)
+	meta.replicas = newReplicas
+	t.metadata.Store(meta)
+	return newReplicas[key]
 }
 
 func (t *tokenAwareHostPolicy) schemaRefreshed(schemaMeta *schemaMeta) {
@@ -729,7 +734,13 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 		if ksMeta, ok := t.getSchemaMeta().keyspaceMeta[qry.Keyspace()]; ok {
 			strategy := ksMeta.placementStrategy
 			if strategy != nil {
-				ht = meta.replicas[strategy.strategyKey()].replicasFor(token)
+				replicas, ok := meta.replicas[strategy.strategyKey()]
+				// Populate lazily when wrapped by a policy that does not forward schemaRefreshed.
+				if !ok && t.mu.TryLock() {
+					replicas = t.addReplicas(strategy)
+					t.mu.Unlock()
+				}
+				ht = replicas.replicasFor(token)
 			}
 		}
 	}

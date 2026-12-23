@@ -206,6 +206,43 @@ func TestHostPolicy_TokenAware_NilHostInfo(t *testing.T) {
 	}
 }
 
+func TestHostPolicy_TokenAware_Wrapped(t *testing.T) {
+	const keyspace = "myKeyspace"
+	policy := SingleHostReadyPolicy(TokenAwareHostPolicy(RoundRobinHostPolicy(), DoNotShuffleReplicas()))
+
+	session := &Session{logger: nopLoggerSingleton}
+	session.schemaDescriber = &schemaDescriber{session: session}
+	session.schemaDescriber.schemaMeta.Store(&schemaMeta{})
+	policy.Init(session)
+	for _, host := range []*HostInfo{
+		{hostId: "0", connectAddress: net.IPv4(10, 0, 0, 1), tokens: []string{"00"}},
+		{hostId: "1", connectAddress: net.IPv4(10, 0, 0, 2), tokens: []string{"25"}},
+		{hostId: "2", connectAddress: net.IPv4(10, 0, 0, 3), tokens: []string{"50"}},
+	} {
+		policy.AddHost(host)
+	}
+	policy.SetPartitioner("OrderedPartitioner")
+
+	// Load the schema after adding hosts.
+	keyspaceMeta := &KeyspaceMetadata{
+		Name:            keyspace,
+		StrategyClass:   "SimpleStrategy",
+		StrategyOptions: map[string]interface{}{"class": "SimpleStrategy", "replication_factor": 2},
+	}
+	keyspaceMeta.placementStrategy = getStrategy(keyspaceMeta, nopLoggerSingleton)
+	session.schemaDescriber.schemaMeta.Store(&schemaMeta{keyspaceMeta: map[string]*KeyspaceMetadata{keyspace: keyspaceMeta}})
+
+	query := &Query{getKeyspace: func() string { return keyspace }}
+	query.RoutingKey([]byte("20"))
+	for i := 0; i < 3; i++ {
+		iter := policy.Pick(newInternalQuery(query, nil))
+		expectHosts(t, "first replica", iter, "1")
+		expectHosts(t, "second replica", iter, "2")
+		expectHosts(t, "non-replica", iter, "0")
+		expectNoMoreHosts(t, iter)
+	}
+}
+
 func TestCOWList_Add(t *testing.T) {
 	var cow cowHostList
 
