@@ -241,28 +241,19 @@ func (n *networkTopology) replicationFactor(dc string) int {
 	return n.dcs[dc]
 }
 
-func (n *networkTopology) haveRF(replicaCounts map[string]int) bool {
-	if len(replicaCounts) != len(n.dcs) {
-		return false
-	}
-
-	for dc, rf := range n.dcs {
-		if rf != replicaCounts[dc] {
-			return false
+func containsHost(hosts []*HostInfo, host *HostInfo) bool {
+	for _, h := range hosts {
+		if h == host {
+			return true
 		}
 	}
-
-	return true
+	return false
 }
 
 func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogger) tokenRingReplicas {
-	dcRacks := make(map[string]map[string]struct{}, len(n.dcs))
-	// skipped hosts in a dc
-	skipped := make(map[string][]*HostInfo, len(n.dcs))
-	// number of replicas per dc
-	replicasInDC := make(map[string]int, len(n.dcs))
 	// dc -> racks
-	seenDCRacks := make(map[string]map[string]struct{}, len(n.dcs))
+	dcRacks := make(map[string]map[string]struct{}, len(n.dcs))
+	hostsInDC := make(map[string]int, len(n.dcs))
 
 	for _, h := range tokenRing.hosts {
 		dc := h.DataCenter()
@@ -274,20 +265,30 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 			dcRacks[dc] = racks
 		}
 		racks[rack] = struct{}{}
+		hostsInDC[dc]++
 	}
 
-	for dc, racks := range dcRacks {
-		replicasInDC[dc] = 0
-		seenDCRacks[dc] = make(map[string]struct{}, len(racks))
+	type dcReplicas struct {
+		seenRacks   map[string]struct{}
+		missing     int
+		rackRepeats int // extra replicas allowed in already-seen racks
+	}
+	dcs := make(map[string]*dcReplicas, len(n.dcs))
+
+	var totalRF int
+	for dc, rf := range n.dcs {
+		totalRF += rf
+		if rf > 0 && hostsInDC[dc] > 0 {
+			racks := len(dcRacks[dc])
+			if rf < racks {
+				racks = rf
+			}
+			dcs[dc] = &dcReplicas{seenRacks: make(map[string]struct{}, racks)}
+		}
 	}
 
 	tokens := tokenRing.tokens
 	replicaRing := make(tokenRingReplicas, 0, len(tokens))
-
-	var totalRF int
-	for _, rf := range n.dcs {
-		totalRF += rf
-	}
 
 	for i, th := range tokenRing.tokens {
 		if rf := n.dcs[th.host.DataCenter()]; rf == 0 {
@@ -295,83 +296,41 @@ func (n *networkTopology) replicaMap(tokenRing *tokenRing, logger StructuredLogg
 			continue
 		}
 
-		for k, v := range skipped {
-			skipped[k] = v[:0]
-		}
-
-		for dc := range n.dcs {
-			replicasInDC[dc] = 0
-			for rack := range seenDCRacks[dc] {
-				delete(seenDCRacks[dc], rack)
-			}
-		}
-
-		replicas := make([]*HostInfo, 0, totalRF)
-		for j := 0; j < len(tokens) && (len(replicas) < totalRF && !n.haveRF(replicasInDC)); j++ {
-			// TODO: ensure we dont add the same host twice
-			p := i + j
-			if p >= len(tokens) {
-				p -= len(tokens)
-			}
-			h := tokens[p].host
-
-			dc := h.DataCenter()
-			rack := h.Rack()
-
+		for dc, d := range dcs {
 			rf := n.dcs[dc]
-			if rf == 0 {
-				// skip this DC, dont know about it or replication factor is zero
-				continue
-			} else if replicasInDC[dc] >= rf {
-				if replicasInDC[dc] > rf {
-					logger.Warning("Replica overflow. Returning empty map.",
-						NewLogFieldInt("rf", rf),
-						NewLogFieldInt("have", replicasInDC[dc]),
-						NewLogFieldString("dc", dc))
-					return tokenRingReplicas{}
-				}
+			for rack := range d.seenRacks {
+				delete(d.seenRacks, rack)
+			}
+			d.rackRepeats = rf - len(dcRacks[dc])
+			d.missing = rf
+			if hostsInDC[dc] < rf {
+				d.missing = hostsInDC[dc]
+			}
+		}
 
-				// have enough replicas in this DC
-				continue
-			} else if _, ok := dcRacks[dc][rack]; !ok {
-				// dont know about this rack
+		// Match Cassandra's NetworkTopologyStrategy host selection and ordering.
+		replicas := make([]*HostInfo, 0, totalRF)
+		dcsToFill := len(dcs)
+		for j := 0; j < len(tokens) && dcsToFill > 0; j++ {
+			h := tokens[(i+j)%len(tokens)].host
+			d := dcs[h.DataCenter()]
+			if d == nil || d.missing == 0 || containsHost(replicas, h) {
 				continue
 			}
 
-			racks := seenDCRacks[dc]
-			if _, ok := racks[rack]; ok && len(racks) == len(dcRacks[dc]) {
-				// we have been through all the racks and dont have RF yet, add this
-				replicas = append(replicas, h)
-				replicasInDC[dc]++
-			} else if !ok {
-				if racks == nil {
-					racks = make(map[string]struct{}, 1)
-					seenDCRacks[dc] = racks
-				}
-
-				// new rack
-				racks[rack] = struct{}{}
-				replicas = append(replicas, h)
-				r := replicasInDC[dc] + 1
-
-				if len(racks) == len(dcRacks[dc]) {
-					// if we have been through all the racks, drain the rest of the skipped
-					// hosts until we have RF. The next iteration will skip in the block
-					// above
-					skippedHosts := skipped[dc]
-					var k int
-					for ; k < len(skippedHosts) && r+k < rf; k++ {
-						sh := skippedHosts[k]
-						replicas = append(replicas, sh)
-					}
-					r += k
-					skipped[dc] = skippedHosts[k:]
-				}
-				replicasInDC[dc] = r
+			rack := h.Rack()
+			if _, ok := d.seenRacks[rack]; !ok {
+				d.seenRacks[rack] = struct{}{}
+			} else if d.rackRepeats > 0 {
+				d.rackRepeats--
 			} else {
-				// already seen this rack, keep hold of this host incase
-				// we dont get enough for rf
-				skipped[dc] = append(skipped[dc], h)
+				continue
+			}
+
+			replicas = append(replicas, h)
+			d.missing--
+			if d.missing == 0 {
+				dcsToFill--
 			}
 		}
 
