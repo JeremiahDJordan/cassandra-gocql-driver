@@ -29,7 +29,10 @@ package gocql
 
 import (
 	"fmt"
+	"net"
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -255,4 +258,76 @@ func TestPlacementStrategy_NetworkStrategy_ReturnEmptyReplicaMapWhenNoReplicasIn
 
 	replicas := strat.replicaMap(&tokenRing{hosts: hosts, tokens: tokens}, nopLoggerSingleton)
 	require.Empty(t, replicas, "expected no replicas, got %d", len(replicas))
+}
+
+// Expected replicas match Cassandra's NetworkTopologyStrategy.
+func TestPlacementStrategy_NetworkStrategy_VirtualNodes(t *testing.T) {
+	// a1 is host a in rack 1 of dc1; A1 is host A in rack 1 of dc2.
+	tests := []struct {
+		name     string
+		dcs      map[string]int
+		ring     string
+		expected []string
+	}{
+		{
+			name:     "one rack",
+			dcs:      map[string]int{"dc1": 3},
+			ring:     "a1 b1 a1 a1 c1 b1",
+			expected: []string{"a1 b1 c1", "b1 a1 c1", "a1 c1 b1", "a1 c1 b1", "c1 b1 a1", "b1 a1 c1"},
+		},
+		{
+			name:     "fewer racks than replicas",
+			dcs:      map[string]int{"dc1": 3},
+			ring:     "a1 b1 a1 c1 d2 b1",
+			expected: []string{"a1 b1 d2", "b1 a1 d2", "a1 c1 d2", "c1 d2 b1", "d2 b1 a1", "b1 a1 d2"},
+		},
+		{
+			name:     "as many racks as replicas",
+			dcs:      map[string]int{"dc1": 3},
+			ring:     "a1 a1 b1 c2 b1 d3",
+			expected: []string{"a1 c2 d3", "a1 c2 d3", "b1 c2 d3", "c2 b1 d3", "b1 d3 c2", "d3 a1 c2"},
+		},
+		{
+			name:     "fewer hosts than replicas",
+			dcs:      map[string]int{"dc1": 3},
+			ring:     "a1 b1 a1",
+			expected: []string{"a1 b1", "b1 a1", "a1 b1"},
+		},
+		{
+			name: "two data centers",
+			dcs:  map[string]int{"dc1": 2, "dc2": 2},
+			ring: "a1 A1 a1 B1 b1 A1 C2",
+			expected: []string{"a1 A1 b1 C2", "A1 a1 b1 C2", "a1 B1 b1 C2", "B1 b1 C2 a1", "b1 A1 C2 a1", "A1 C2 a1 b1",
+				"C2 a1 A1 b1"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			hosts := make(map[string]*HostInfo)
+			ring := &tokenRing{}
+			for i, name := range strings.Fields(test.ring) {
+				host, ok := hosts[name]
+				if !ok {
+					host = &HostInfo{hostId: name, connectAddress: net.IPv4(10, 0, 0, byte(i+1)), dataCenter: "dc1", rack: name[1:]}
+					if name[0] < 'a' {
+						host.dataCenter = "dc2"
+					}
+					hosts[name] = host
+					ring.hosts = append(ring.hosts, host)
+				}
+				ring.tokens = append(ring.tokens, hostToken{token: orderedToken(strconv.Itoa(i)), host: host})
+			}
+
+			var actual []string
+			for _, replicas := range newNetworkTopology(test.dcs).replicaMap(ring, nopLoggerSingleton) {
+				var names []string
+				for _, host := range replicas.hosts {
+					names = append(names, host.HostID())
+				}
+				actual = append(actual, strings.Join(names, " "))
+			}
+			require.Equal(t, test.expected, actual)
+		})
+	}
 }
