@@ -243,6 +243,23 @@ func (p *policyConnPool) getPool(host *HostInfo) (pool *hostConnPool, ok bool) {
 	return
 }
 
+// inFlight returns the number of in-flight requests on host, or false if there are no active connections.
+func (p *policyConnPool) inFlight(host *HostInfo) (int, bool) {
+	pool, ok := p.getPool(host)
+	if !ok {
+		return 0, false
+	}
+
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+
+	n := 0
+	for _, conn := range pool.conns {
+		n += conn.streams.InUse()
+	}
+	return n, len(pool.conns) > 0
+}
+
 func (p *policyConnPool) getPoolByHostID(hostID string) (pool *hostConnPool, ok bool) {
 	p.mu.RLock()
 	pool, ok = p.hostConnPools[hostID]
