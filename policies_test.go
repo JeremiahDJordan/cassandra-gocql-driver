@@ -37,6 +37,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
 )
 
 // Tests of the round-robin host selection policy implementation
@@ -1098,4 +1100,80 @@ func TestHostPolicy_TokenAware_TopologyChangeUpdatesAllKeyspaces(t *testing.T) {
 			t.Error("other keyspace still has removed host in replica map - STALE after topology change!")
 		}
 	})
+}
+
+func TestHostPolicy_TokenAware_PreferLessBusyReplicas(t *testing.T) {
+	const keyspace = "myKeyspace"
+	policy := TokenAwareHostPolicy(DCAwareRoundRobinPolicy("local"), DoNotShuffleReplicas(), PreferLessBusyReplicas(),
+		NonLocalReplicasFallback())
+
+	// Hosts 0 through 3 are the replicas of token "00".
+	hosts := []*HostInfo{
+		{hostId: "0", connectAddress: net.IPv4(10, 0, 0, 1), tokens: []string{"00"}, dataCenter: "local"},
+		{hostId: "1", connectAddress: net.IPv4(10, 0, 0, 2), tokens: []string{"10"}, dataCenter: "remote"},
+		{hostId: "2", connectAddress: net.IPv4(10, 0, 0, 3), tokens: []string{"20"}, dataCenter: "local"},
+		{hostId: "3", connectAddress: net.IPv4(10, 0, 0, 4), tokens: []string{"30"}, dataCenter: "local"},
+		{hostId: "4", connectAddress: net.IPv4(10, 0, 0, 5), tokens: []string{"40"}, dataCenter: "local"},
+	}
+	session := &Session{pool: &policyConnPool{hostConnPools: make(map[string]*hostConnPool)}, logger: nopLoggerSingleton}
+	session.schemaDescriber = &schemaDescriber{session: session}
+	session.schemaDescriber.schemaMeta.Store(&schemaMeta{})
+	for _, host := range hosts {
+		session.pool.hostConnPools[host.HostID()] = &hostConnPool{
+			conns: []*Conn{{streams: streams.New(protoVersion4)}, {streams: streams.New(protoVersion4)}},
+		}
+	}
+	policy.Init(session)
+	for _, host := range hosts {
+		policy.AddHost(host)
+	}
+	policy.SetPartitioner("OrderedPartitioner")
+
+	keyspaceMeta := &KeyspaceMetadata{
+		Name:            keyspace,
+		StrategyClass:   "NetworkTopologyStrategy",
+		StrategyOptions: map[string]interface{}{"class": "NetworkTopologyStrategy", "local": 3, "remote": 1},
+	}
+	keyspaceMeta.placementStrategy = getStrategy(keyspaceMeta, nopLoggerSingleton)
+	schema := &schemaMeta{keyspaceMeta: map[string]*KeyspaceMetadata{keyspace: keyspaceMeta}}
+	session.schemaDescriber.schemaMeta.Store(schema)
+	policy.(schemaRefreshNotifier).schemaRefreshed(schema)
+
+	startRequests := func(host, conn, n int) {
+		for i := 0; i < n; i++ {
+			session.pool.hostConnPools[hosts[host].HostID()].conns[conn].streams.GetStream()
+		}
+	}
+	query := &Query{getKeyspace: func() string { return keyspace }}
+	query.RoutingKey([]byte("00"))
+	expectOrder := func(msg string, hostIDs ...string) {
+		t.Helper()
+		iter := policy.Pick(newInternalQuery(query, nil))
+		for _, id := range hostIDs {
+			expectHosts(t, msg, iter, id)
+		}
+		expectNoMoreHosts(t, iter)
+	}
+
+	expectOrder("equally busy", "0", "2", "3", "1", "4")
+
+	startRequests(0, 0, 2)
+	startRequests(0, 1, 2)
+	startRequests(2, 0, 3)
+	expectOrder("first replica is busier", "2", "0", "3", "1", "4")
+
+	startRequests(2, 1, 1)
+	expectOrder("equally busy again", "0", "2", "3", "1", "4")
+
+	startRequests(2, 1, 1)
+	expectOrder("second replica is busier", "0", "2", "3", "1", "4")
+
+	session.pool.hostConnPools[hosts[2].HostID()].conns = nil
+	expectOrder("second replica has no connection", "3", "2", "0", "1", "4")
+
+	delete(session.pool.hostConnPools, hosts[2].HostID())
+	expectOrder("second replica has no pool", "3", "2", "0", "1", "4")
+
+	hosts[0].setState(NodeDown)
+	expectOrder("only one replica is connected", "2", "3", "1", "4")
 }

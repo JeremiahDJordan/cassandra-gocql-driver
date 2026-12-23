@@ -447,6 +447,26 @@ func NonLocalReplicasFallback() func(policy *tokenAwareHostPolicy) {
 	}
 }
 
+// PreferLessBusyReplicas returns an option function that compares the first two
+// up, connected local replicas and tries the one with fewer in-flight requests
+// in this session first.
+//
+// This option works best with ShuffleReplicas. Without shuffling, the same two
+// replicas are always compared for a partition, and with DoNotShuffleReplicas,
+// lightweight transactions on that partition may not start at the same replica.
+//
+// Locality is determined by the fallback policy. With RackAwareRoundRobinPolicy,
+// only replicas in the local rack are considered local, so no comparison takes
+// place if the local rack holds only one replica.
+//
+// A host that fails requests quickly has few requests in flight and may receive
+// more queries as a result.
+func PreferLessBusyReplicas() func(*tokenAwareHostPolicy) {
+	return func(t *tokenAwareHostPolicy) {
+		t.preferLessBusyReplicas = true
+	}
+}
+
 // ShuffledTokenAwareHostPolicy is a token aware host selection policy that shuffles replicas.
 //
 // Note: TokenAwareHostPolicy requires the metadata cache to be enabled.
@@ -496,6 +516,7 @@ type tokenAwareHostPolicy struct {
 	shuffleReplicas          bool
 	nonLocalReplicasFallback bool
 	shuffleDecisionExplicit  bool
+	preferLessBusyReplicas   bool
 
 	// mu protects writes to hosts, partitioner, metadata.
 	// reads can be unlocked as long as they are not used for updating state later.
@@ -504,6 +525,7 @@ type tokenAwareHostPolicy struct {
 	partitioner string
 	metadata    atomic.Value // *clusterMeta
 
+	pool   *policyConnPool
 	logger StructuredLogger
 }
 
@@ -518,6 +540,7 @@ func (t *tokenAwareHostPolicy) Init(s *Session) {
 	t.getKeyspaceMetadata = s.KeyspaceMetadata
 	t.getKeyspaceName = func() string { return s.cfg.Keyspace }
 	t.getSchemaMeta = s.schemaDescriber.getSchemaMetaForRead
+	t.pool = s.pool
 	t.logger = s.logger
 	if !t.shuffleDecisionExplicit {
 		t.logger.Warning("By default, token aware policy doesn't shuffle the replicas which isn't recommended. If this is intentional, use the DoNotShuffleReplicas option to make this warning go away (e.g. TokenAwareHostPolicy(fallbackpolicy, DoNotShuffleReplicas))")
@@ -706,6 +729,34 @@ func (m *clusterMeta) resetTokenRing(partitioner string, hosts []*HostInfo, logg
 	m.tokenRing = tokenRing
 }
 
+// lessBusyFirst swaps the first two up, connected local replicas if the second has fewer in-flight requests.
+func (t *tokenAwareHostPolicy) lessBusyFirst(replicas []*HostInfo) []*HostInfo {
+	tierer, tiererOk := t.fallback.(HostTierer)
+	first, firstInFlight := -1, 0
+	for i, h := range replicas {
+		if !h.IsUp() || (tiererOk && tierer.HostTier(h) != 0) || (!tiererOk && !t.fallback.IsLocal(h)) {
+			continue
+		}
+		inFlight, ok := t.pool.inFlight(h)
+		if !ok {
+			continue
+		}
+		if first == -1 {
+			first, firstInFlight = i, inFlight
+			continue
+		}
+		if inFlight < firstInFlight {
+			if !t.shuffleReplicas {
+				// Copy before swapping because the unshuffled replica slice is shared.
+				replicas = append([]*HostInfo(nil), replicas...)
+			}
+			replicas[first], replicas[i] = replicas[i], replicas[first]
+		}
+		break
+	}
+	return replicas
+}
+
 func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 	if qry == nil {
 		return t.fallback.Pick(qry)
@@ -742,6 +793,9 @@ func (t *tokenAwareHostPolicy) Pick(qry ExecutableStatement) NextHost {
 		replicas = ht.hosts
 		if t.shuffleReplicas {
 			replicas = shuffleHosts(replicas)
+		}
+		if t.preferLessBusyReplicas && t.pool != nil {
+			replicas = t.lessBusyFirst(replicas)
 		}
 	}
 
