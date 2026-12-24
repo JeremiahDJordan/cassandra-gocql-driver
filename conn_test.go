@@ -51,6 +51,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/apache/cassandra-gocql-driver/v2/internal/streams"
+	"github.com/apache/cassandra-gocql-driver/v2/lz4"
 )
 
 const (
@@ -1191,7 +1192,7 @@ func (srv *TestServer) serve() {
 				var reader io.Reader = conn
 
 				if useProtoV5 && startupCompleted {
-					frame, _, err := readUncompressedSegment(conn)
+					frame, _, err := readUncompressedSegment(conn, nil)
 					if err != nil {
 						if errors.Is(err, io.EOF) {
 							return
@@ -1473,7 +1474,7 @@ finish:
 	}
 
 	if *useProtoV5 && *startupCompleted {
-		segment, err := newUncompressedSegment(respFrame.buf, true)
+		segment, err := appendUncompressedSegment(nil, respFrame.buf, true)
 		if err == nil {
 			_, err = conn.Write(segment)
 		}
@@ -1579,7 +1580,7 @@ func TestConnProcessAllFramesInSingleSegment(t *testing.T) {
 		buf = append(buf, framer1.buf...)
 		buf = append(buf, framer2.buf...)
 
-		uncompressedSegment, err := newUncompressedSegment(buf, true)
+		uncompressedSegment, err := appendUncompressedSegment(nil, buf, true)
 		require.NoError(t, err)
 
 		_, err = client.Write(uncompressedSegment)
@@ -1612,6 +1613,72 @@ func TestConnProcessAllFramesInSingleSegment(t *testing.T) {
 	case err := <-errCh:
 		require.NoError(t, err)
 	}
+}
+
+// TestConnRecvSegmentKeepsBodies checks that a response body doesn't change when later segments are read.
+func TestConnRecvSegmentKeepsBodies(t *testing.T) {
+	for _, compressor := range []Compressor{nil, lz4.LZ4Compressor{}} {
+		t.Run(fmt.Sprintf("compressed=%t", compressor != nil), func(t *testing.T) {
+			c, server := newByteMetricsConn(t, protoVersion5, compressor)
+
+			// Response body sizes per write; responses in the same write share a segment when they fit.
+			writes := [][]int{
+				{4},
+				{0, 10, 60000, 200, 60000},
+				{maxSegmentPayloadSize - frameHeadSize},
+				{maxSegmentPayloadSize - frameHeadSize + 1},
+				{5 * maxSegmentPayloadSize},
+				{200, 4, 200},
+			}
+
+			var expected [][]byte
+			var data []byte
+			calls := make([]*callReq, 0)
+			for _, sizes := range writes {
+				response := newFramer(nil, protoVersion5, GlobalTypes)
+				response.compres = compressor
+				for _, size := range sizes {
+					stream := len(calls) + 1
+					call := &callReq{streamID: stream, resp: make(chan callResp, 1)}
+					calls = append(calls, call)
+					c.calls[stream] = call
+
+					body := bytes.Repeat([]byte(fmt.Sprintf("body %d ", stream)), size/7+1)[:size]
+					expected = append(expected, body)
+
+					frame := newFramer(nil, protoVersion5, GlobalTypes)
+					frame.writeHeader(0, opResult, stream)
+					frame.buf[0] |= protoDirectionMask
+					frame.buf = append(frame.buf, body...)
+					require.NoError(t, frame.finish())
+					response.buf = append(response.buf, frame.buf...)
+				}
+				require.NoError(t, response.prepareModernLayout())
+				data = append(data, response.buf...)
+			}
+
+			go server.Write(data)
+			for range writes {
+				require.NoError(t, c.recvSegment(c.ctx))
+			}
+
+			for i, call := range calls {
+				resp := <-call.resp
+				require.NoError(t, resp.err)
+				require.True(t, bytes.Equal(expected[i], resp.framer.buf), "body of stream %d changed", i+1)
+			}
+		})
+	}
+}
+
+func TestConnRecvSegmentInvalidFrameLength(t *testing.T) {
+	c, server := newByteMetricsConn(t, protoVersion5, nil)
+
+	segment, err := appendUncompressedSegment(nil, []byte{0x85, 0, 0, 1, byte(opResult), 0x80, 0, 0, 0}, false)
+	require.NoError(t, err)
+	go server.Write(segment)
+
+	require.EqualError(t, c.recvSegment(c.ctx), "frame body length can not be less than 0: -2147483648")
 }
 
 type unitFuncQueryObserver func(context.Context, ObservedQuery)

@@ -376,9 +376,9 @@ func readByteMetricsRequest(r io.Reader, proto byte, compressor Compressor) (fra
 		var payload []byte
 		var err error
 		if compressor != nil {
-			payload, _, err = readCompressedSegment(r, compressor)
+			payload, _, err = readCompressedSegment(r, compressor, nil)
 		} else {
-			payload, _, err = readUncompressedSegment(r)
+			payload, _, err = readUncompressedSegment(r, nil)
 		}
 		if err != nil {
 			return frameHeader{}, nil, err
@@ -493,9 +493,9 @@ func TestByteMetricsSharedSegment(t *testing.T) {
 			var segment []byte
 			var err error
 			if compressed {
-				segment, err = newCompressedSegment(payload, true, compressor)
+				segment, err = appendCompressedSegment(nil, payload, true, compressor)
 			} else {
-				segment, err = newUncompressedSegment(payload, true)
+				segment, err = appendUncompressedSegment(nil, payload, true)
 			}
 			require.NoError(t, err)
 			received := make(chan error, 1)
