@@ -805,24 +805,13 @@ func (c *Conn) releaseStream(call *callReq) {
 }
 
 func (c *Conn) recvSegment(ctx context.Context) error {
-	var (
-		frame           []byte
-		isSelfContained bool
-		err             error
-	)
-
 	// Read segment without timeout, as this is being run in a loop waiting for the next segment
 	readTimeout := c.r.GetTimeout()
 	if readTimeout > 0 {
 		c.r.SetTimeout(0)
 	}
 
-	// Read frame based on compression
-	if c.compressor != nil {
-		frame, isSelfContained, err = readCompressedSegment(c.r, c.compressor)
-	} else {
-		frame, isSelfContained, err = readUncompressedSegment(c.r)
-	}
+	payload, isSelfContained, err := c.readSegment(nil)
 
 	// Restore timeout for subsequent segment reads in multi-segment frames
 	if readTimeout > 0 {
@@ -833,71 +822,63 @@ func (c *Conn) recvSegment(ctx context.Context) error {
 		return err
 	}
 
-	if isSelfContained {
-		return c.processAllFramesInSegment(ctx, bytes.NewReader(frame))
+	if !isSelfContained {
+		payload, err = c.recvPartialFrames(payload)
+		if err != nil {
+			return err
+		}
 	}
 
-	head, err := readHeader(bytes.NewReader(frame), c.headerBuf[:])
-	if err != nil {
-		return err
-	}
-
-	buf := bytes.NewBuffer(make([]byte, 0, head.length+frameHeadSize))
-	buf.Write(frame)
-
-	// Computing how many bytes of message left to read
-	bytesToRead := head.length - len(frame) + frameHeadSize
-
-	err = c.recvPartialFrames(buf, bytesToRead)
-	if err != nil {
-		return err
-	}
-
-	return c.processFrame(ctx, buf)
+	return c.processAllFramesInSegment(ctx, &segmentPayload{buf: payload})
 }
 
-// recvPartialFrames reads proto v5 segments from Conn.r and writes decoded partial frames to dst.
-// It reads data until the bytesToRead is reached.
-// If Conn.compressor is not nil, it processes Compressed Format segments.
-func (c *Conn) recvPartialFrames(dst *bytes.Buffer, bytesToRead int) error {
-	var (
-		read            int
-		frame           []byte
-		isSelfContained bool
-		err             error
-	)
+// readSegment reads a protocol v5 segment from c.r and appends its payload to dst.
+func (c *Conn) readSegment(dst []byte) ([]byte, bool, error) {
+	if c.compressor != nil {
+		return readCompressedSegment(c.r, c.compressor, dst)
+	}
+	return readUncompressedSegment(c.r, dst)
+}
 
-	for read != bytesToRead {
-		// Read frame based on compression
-		if c.compressor != nil {
-			frame, isSelfContained, err = readCompressedSegment(c.r, c.compressor)
-		} else {
-			frame, isSelfContained, err = readUncompressedSegment(c.r)
-		}
+// recvPartialFrames reads the remaining protocol v5 segments of a multi-segment frame
+// starting with payload, releasing payload back to segmentBufferPool.
+func (c *Conn) recvPartialFrames(payload []byte) ([]byte, error) {
+	head, err := readHeader(bytes.NewReader(payload), c.headerBuf[:])
+	if err != nil {
+		return nil, err
+	}
+	if head.length < 0 {
+		return nil, fmt.Errorf("frame body length can not be less than 0: %d", head.length)
+	}
+
+	frameLength := frameHeadSize + head.length
+	// Extra crc32Size room lets readUncompressedSegment read the payload and checksum together.
+	frame := append(make([]byte, 0, frameLength+crc32Size), payload...)
+	segmentBufferPool.Put(&payload)
+
+	for len(frame) < frameLength {
+		var isSelfContained bool
+		frame, isSelfContained, err = c.readSegment(frame)
 		if err != nil {
-			return fmt.Errorf("gocql: failed to read non self-contained frame: %w", err)
+			return nil, fmt.Errorf("gocql: failed to read non self-contained frame: %w", err)
 		}
 
 		if isSelfContained {
-			return fmt.Errorf("gocql: received self-contained segment, but expected not")
+			return nil, fmt.Errorf("gocql: received self-contained segment, but expected not")
 		}
-
-		if totalLength := dst.Len() + len(frame); totalLength > dst.Cap() {
-			return fmt.Errorf("gocql: expected partial frame of length %d, got %d", dst.Cap(), totalLength)
-		}
-
-		// Write the frame to the destination writer
-		n, _ := dst.Write(frame)
-		read += n
 	}
 
-	return nil
+	if len(frame) > frameLength {
+		return nil, fmt.Errorf("gocql: expected partial frame of length %d, got %d", frameLength, len(frame))
+	}
+
+	return frame, nil
 }
 
-func (c *Conn) processAllFramesInSegment(ctx context.Context, r *bytes.Reader) error {
+func (c *Conn) processAllFramesInSegment(ctx context.Context, payload *segmentPayload) error {
 	var err error
-	for r.Len() > 0 && err == nil {
-		err = c.processFrame(ctx, r)
+	for payload.Len() > 0 && err == nil {
+		err = c.processFrame(ctx, payload)
 	}
 
 	return err
