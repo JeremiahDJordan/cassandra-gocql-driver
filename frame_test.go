@@ -277,17 +277,17 @@ func (m testMockedCompressor) AppendCompressed(dst, src []byte) ([]byte, error) 
 	return append(dst, src...), nil
 }
 
-func (m testMockedCompressor) AppendDecompressed(_, src []byte, decompressedLength uint32) ([]byte, error) {
+func (m testMockedCompressor) AppendDecompressed(dst, src []byte, decompressedLength uint32) ([]byte, error) {
 	if m.expectedError != nil {
 		return nil, m.expectedError
 	}
 
 	// simulating invalid size of decoded data
 	if m.invalidateDecodedDataLength {
-		return src[:decompressedLength-1], nil
+		return append(dst, src[:decompressedLength-1]...), nil
 	}
 
-	return src, nil
+	return append(dst, src...), nil
 }
 
 func (m testMockedCompressor) AppendCompressedWithLength(dst, src []byte) ([]byte, error) {
@@ -368,7 +368,7 @@ func Test_readUncompressedFrame(t *testing.T) {
 				frame = tt.modifyFrame(frame)
 			}
 
-			readFrame, isSelfContained, err := readUncompressedSegment(bytes.NewReader(frame))
+			readFrame, isSelfContained, err := readUncompressedSegment(bytes.NewReader(frame), nil)
 
 			if tt.expectedErr != "" {
 				require.Error(t, err)
@@ -479,7 +479,7 @@ func Test_readCompressedFrame(t *testing.T) {
 				frame = tt.modifyFrameFn(frame)
 			}
 
-			readFrame, selfContained, err := readCompressedSegment(bytes.NewReader(frame), tt.compressor)
+			readFrame, selfContained, err := readCompressedSegment(bytes.NewReader(frame), tt.compressor, nil)
 
 			switch {
 			case tt.expectedErrorMsg != "":

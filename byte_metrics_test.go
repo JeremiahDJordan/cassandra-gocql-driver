@@ -376,9 +376,9 @@ func readByteMetricsRequest(r io.Reader, proto byte, compressor Compressor) (fra
 		var payload []byte
 		var err error
 		if compressor != nil {
-			payload, _, err = readCompressedSegment(r, compressor)
+			payload, _, err = readCompressedSegment(r, compressor, nil)
 		} else {
-			payload, _, err = readUncompressedSegment(r)
+			payload, _, err = readUncompressedSegment(r, nil)
 		}
 		if err != nil {
 			return frameHeader{}, nil, err
